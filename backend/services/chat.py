@@ -7,6 +7,7 @@ from integrations.chad import (
     ChadTimeoutError,
     ChadUnavailableError,
 )
+from services.context import Message, summary_request
 
 
 class ChatServiceError(Exception):
@@ -25,21 +26,30 @@ def _truncate_preview(text: str, max_length: int = 80) -> str:
     return f'{text[: max_length - 1]}…'
 
 
-def _generate_demo_reply(messages: list[dict[str, str]]) -> str:
-    user_messages = [m['content'] for m in messages if m['role'] == 'user']
+def _generate_demo_reply(messages: list[Message]) -> str:
+    dialogue = [m for m in messages if m['role'] != 'system']
+    user_messages = [m['content'] for m in dialogue if m['role'] == 'user']
     last_user = user_messages[-1]
+    summary_note = ' Пересказ в контексте: есть.' if len(dialogue) < len(messages) else ''
 
     if len(user_messages) == 1:
         return (
             f'[Demo] Вы написали: «{last_user}». Это локальный демо-ответ без обращения к '
             'внешнему API. Задайте уточнение — история диалога будет передана на следующем ходе.'
+            f'{summary_note}'
         )
 
     prev_user = _truncate_preview(user_messages[-2])
     return (
         f'[Demo] Получено уточнение (ход {len(user_messages)}, сообщений в контексте: '
-        f'{len(messages)}): «{last_user}». Предыдущий вопрос в контексте: «{prev_user}».'
+        f'{len(dialogue)}): «{last_user}». Предыдущий вопрос в контексте: «{prev_user}».'
+        f'{summary_note}'
     )
+
+
+def _generate_demo_summary(summary: str | None, turns: list[tuple[str, str]]) -> str:
+    questions = ' '.join(f'«{_truncate_preview(question, 40)}»' for question, _ in turns)
+    return f'{summary or "[Demo-сводка]"} {questions}'
 
 
 class ChatService:
@@ -53,7 +63,18 @@ class ChatService:
         self._settings = settings if settings is not None else load_settings()
         self._chad_client = chad_client
 
-    async def generate_reply(self, messages: list[dict[str, str]]) -> str:
+    @property
+    def context_budget(self) -> int:
+        """How many characters of dialogue the model is given."""
+        return self._settings.context_budget_chars
+
+    async def summarize(self, summary: str | None, turns: list[tuple[str, str]]) -> str:
+        """Fold old turns (question, answer) into the running summary of a chat."""
+        if self._settings.chat_mode == 'demo':
+            return _generate_demo_summary(summary, turns)
+        return await self.generate_reply(summary_request(summary, turns, self.context_budget))
+
+    async def generate_reply(self, messages: list[Message]) -> str:
         mode = self._settings.chat_mode
         if mode == 'demo':
             return _generate_demo_reply(messages)

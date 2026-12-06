@@ -6,13 +6,14 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from models import Chat, ChatTurn
-from services.chat import ChatService, ChatServiceError
-from services.memory import apply_sliding_window
+from services.chat import ChatServiceError
 
 DEFAULT_TITLE = 'Новый чат'
 
 
 class ChatStorage:
+    """Chats and their turns in PostgreSQL. Every method is one short transaction."""
+
     def __init__(self, session: AsyncSession) -> None:
         self.session = session
 
@@ -34,10 +35,26 @@ class ChatStorage:
             )
             return await self._owned_chat(owner_id, chat_id)
 
-    async def get(self, owner_id: UUID, chat_id: UUID) -> tuple[Chat, list[ChatTurn]]:
+    async def get(
+        self, owner_id: UUID, chat_id: UUID, after: int = 0
+    ) -> tuple[Chat, list[ChatTurn]]:
+        """The chat and its turns that come after position `after`."""
+        async with self.session.begin():
+            chat = await self._owned_chat(owner_id, chat_id)
+            return chat, await self._turns(chat_id, after)
+
+    async def tail(self, owner_id: UUID, chat_id: UUID) -> tuple[Chat, list[ChatTurn]]:
+        """The chat and the turns its summary does not cover yet."""
+        async with self.session.begin():
+            chat = await self._owned_chat(owner_id, chat_id)
+            return chat, await self._turns(chat_id, chat.summary_upto)
+
+    async def save_summary(self, owner_id: UUID, chat_id: UUID, upto: int, summary: str) -> None:
+        """Move the summary forward to `upto`, unless a parallel request already got there."""
         async with self.session.begin():
             chat = await self._owned_chat(owner_id, chat_id, lock=True)
-            return chat, await self._history(chat.id)
+            if upto > chat.summary_upto:
+                chat.summary, chat.summary_upto = summary, upto
 
     async def rename(self, owner_id: UUID, chat_id: UUID, title: str) -> Chat:
         async with self.session.begin():
@@ -51,80 +68,60 @@ class ChatStorage:
             chat = await self._owned_chat(owner_id, chat_id, lock=True)
             chat.deleted_at = datetime.now(UTC)
 
-    async def send(
-        self,
-        owner_id: UUID,
-        chat_id: UUID,
-        turn_id: UUID,
-        content: str,
-        service: ChatService,
-        *,
-        memory_limit: int | None = None,
-    ) -> tuple[Chat, list[ChatTurn]]:
-        chat, turns = await self.get(owner_id, chat_id)
-        if self._already_saved(turns, turn_id, content):
-            return chat, turns
-        revision = chat.revision
-        history = []
-        for turn in turns:
-            history.extend(
-                (
-                    {'role': 'user', 'content': turn.user_content},
-                    {'role': 'assistant', 'content': turn.assistant_content},
-                )
-            )
-        history.append({'role': 'user', 'content': content})
-        context = apply_sliding_window(history, memory_limit)
-        answer = (await service.generate_reply(context)).strip()
-        if not answer or '\0' in answer:
-            raise ChatServiceError(502, 'invalid_reply', 'Получен некорректный ответ модели.')
+    async def is_saved(self, owner_id: UUID, chat_id: UUID, turn_id: UUID, content: str) -> bool:
+        """True when this turn is already in the chat, i.e. the request is a retry."""
+        async with self.session.begin():
+            await self._owned_chat(owner_id, chat_id)
+            return await self._is_saved(chat_id, turn_id, content)
 
+    async def add_turn(
+        self, owner_id: UUID, chat_id: UUID, turn_id: UUID, content: str, answer: str
+    ) -> None:
+        """Append the turn at the next free position; a retry of a saved turn changes nothing."""
         async with self.session.begin():
             chat = await self._owned_chat(owner_id, chat_id, lock=True)
-            turns = await self._history(chat_id)
-            if self._already_saved(turns, turn_id, content):
-                return chat, turns
-            if chat.revision != revision:
-                raise ChatServiceError(
-                    409, 'chat_changed', 'В чате появилось новое сообщение. Повторите отправку.'
+            if await self._is_saved(chat_id, turn_id, content):
+                return
+            chat.revision += 1
+            self.session.add(
+                ChatTurn(
+                    chat_id=chat_id,
+                    id=turn_id,
+                    position=chat.revision,
+                    user_content=content,
+                    assistant_content=answer,
                 )
-
-            turn = ChatTurn(
-                chat_id=chat_id,
-                id=turn_id,
-                position=revision + 1,
-                user_content=content,
-                assistant_content=answer,
             )
-            self.session.add(turn)
-            if revision == 0 and chat.title == DEFAULT_TITLE:
+            if chat.revision == 1 and chat.title == DEFAULT_TITLE:
                 chat.title = ' '.join(content.split())[:80]
-            chat.revision = turn.position
             chat.updated_at = datetime.now(UTC)
-        return chat, [*turns, turn]
 
     async def _owned_chat(self, owner_id: UUID, chat_id: UUID, *, lock: bool = False) -> Chat:
-        statement = select(Chat).where(
-            Chat.id == chat_id, Chat.owner_id == owner_id, Chat.deleted_at.is_(None)
+        # The session lives for the whole request, so always re-read the row from the database.
+        statement = (
+            select(Chat)
+            .where(Chat.id == chat_id, Chat.owner_id == owner_id, Chat.deleted_at.is_(None))
+            .execution_options(populate_existing=True)
         )
         if lock:
-            statement = statement.with_for_update().execution_options(populate_existing=True)
+            statement = statement.with_for_update()
         chat = await self.session.scalar(statement)
         if chat is None:
             raise ChatServiceError(404, 'chat_not_found', 'Чат не найден.')
         return chat
 
-    async def _history(self, chat_id: UUID) -> list[ChatTurn]:
+    async def _turns(self, chat_id: UUID, after: int) -> list[ChatTurn]:
         rows = await self.session.scalars(
-            select(ChatTurn).where(ChatTurn.chat_id == chat_id).order_by(ChatTurn.position)
+            select(ChatTurn)
+            .where(ChatTurn.chat_id == chat_id, ChatTurn.position > after)
+            .order_by(ChatTurn.position)
         )
         return list(rows)
 
-    @staticmethod
-    def _already_saved(turns: list[ChatTurn], turn_id: UUID, content: str) -> bool:
-        for turn in turns:
-            if turn.id == turn_id:
-                if turn.user_content != content:
-                    raise ChatServiceError(409, 'turn_conflict', 'Этот запрос уже был отправлен.')
-                return True
-        return False
+    async def _is_saved(self, chat_id: UUID, turn_id: UUID, content: str) -> bool:
+        turn = await self.session.get(ChatTurn, (chat_id, turn_id))
+        if turn is None:
+            return False
+        if turn.user_content != content:
+            raise ChatServiceError(409, 'turn_conflict', 'Этот запрос уже был отправлен.')
+        return True

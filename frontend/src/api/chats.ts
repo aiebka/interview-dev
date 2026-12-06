@@ -23,12 +23,10 @@ export const savedChats = {
   rename: (id: string, title: string) =>
     apiRequest<ChatSummary>(`/api/chats/${id}`, jsonRequest('PATCH', { title })),
   delete: (id: string) => apiRequest<void>(`/api/chats/${id}`, { method: 'DELETE' }),
-  send: (chatId: string, id: string, content: string, memoryLimit?: number) =>
+  // `after` is how many turns the client already has; the server returns only later ones.
+  send: (chatId: string, id: string, content: string, after: number) =>
     apiRequest<ChatDetail>(
       `/api/chats/${chatId}/messages`,
-      jsonRequest(
-        'POST',
-        memoryLimit !== undefined ? { id, content, memory_limit: memoryLimit } : { id, content },
-      ),
+      jsonRequest('POST', { id, content, after }),
     ),
 };

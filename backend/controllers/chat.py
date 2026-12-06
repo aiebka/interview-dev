@@ -1,12 +1,12 @@
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Request
-from pydantic import BaseModel, Field, StrictInt, StrictStr, field_validator
+from pydantic import BaseModel, StrictStr, field_validator
 
 from db import database_enabled
 from services.accounts import SESSION_COOKIE, AccountService
 from services.chat import ChatService, ChatServiceError
-from services.memory import MAX_MEMORY_LIMIT, MIN_MEMORY_LIMIT, apply_sliding_window
+from services.context import build_context
 
 
 class ChatMessage(BaseModel):
@@ -24,9 +24,6 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: list[ChatMessage]
-    memory_limit: StrictInt | None = Field(
-        default=None, ge=MIN_MEMORY_LIMIT, le=MAX_MEMORY_LIMIT
-    )
 
     @field_validator('messages')
     @classmethod
@@ -62,6 +59,6 @@ async def create_chat_reply(
         accounts = await request.state.dishka_container.get(AccountService)
         await accounts.current_user(request.cookies.get(SESSION_COOKIE))
     history = [{'role': item.role, 'content': item.content} for item in payload.messages]
-    history = apply_sliding_window(history, payload.memory_limit)
-    reply_text = await service.generate_reply(history)
+    context = build_context(history[:-1], history[-1]['content'], service.context_budget)
+    reply_text = await service.generate_reply(context)
     return ChatResponse(message=ChatMessage(role='assistant', content=reply_text))
