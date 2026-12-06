@@ -1,13 +1,20 @@
+import json
+import logging
+import time
+from collections.abc import AsyncIterator
+
 from config import Settings, load_settings
 from integrations.chad import (
     ChadAuthError,
     ChadClient,
+    ChadClientError,
     ChadModelError,
     ChadQuotaError,
     ChadTimeoutError,
-    ChadUnavailableError,
 )
 from services.context import Message, summary_request
+
+logger = logging.getLogger(__name__)
 
 
 class ChatServiceError(Exception):
@@ -52,8 +59,52 @@ def _generate_demo_summary(summary: str | None, turns: list[tuple[str, str]]) ->
     return f'{summary or "[Demo-сводка]"} {questions}'
 
 
+# Chad failure -> (HTTP status, code, safe message). A subclass goes before its parent.
+_CHAD_ERRORS: tuple[tuple[type[ChadClientError], int, str, str], ...] = (
+    (
+        ChadAuthError,
+        502,
+        'chad_auth_error',
+        'Ошибка авторизации в Chad API. Проверьте серверную переменную CHAD_API_KEY.',
+    ),
+    (
+        ChadQuotaError,
+        429,
+        'chad_quota_exceeded',
+        'Исчерпан лимит или баланс Chad API. Попробуйте позже или проверьте квоту аккаунта.',
+    ),
+    (
+        ChadModelError,
+        502,
+        'chad_model_error',
+        'Выбранная модель Chad недоступна. Проверьте CHAD_MODEL и список моделей в '
+        'GET /api/v1/models.',
+    ),
+    (
+        ChadTimeoutError,
+        504,
+        'chad_timeout',
+        'Превышено время ожидания ответа от Chad API. Попробуйте повторить запрос.',
+    ),
+    (
+        ChadClientError,
+        503,
+        'chad_unavailable',
+        'Сервис Chad API временно недоступен. Попробуйте повторить запрос позже.',
+    ),
+)
+
+
+def _service_error(exc: ChadClientError) -> ChatServiceError:
+    return next(
+        ChatServiceError(status, code, message)
+        for kind, status, code, message in _CHAD_ERRORS
+        if isinstance(exc, kind)
+    )
+
+
 class ChatService:
-    """Orchestrates demo and Chad chat completion flows."""
+    """The only place that talks to the model: demo or Chad, fallback model, telemetry."""
 
     def __init__(
         self,
@@ -72,13 +123,22 @@ class ChatService:
         """Fold old turns (question, answer) into the running summary of a chat."""
         if self._settings.chat_mode == 'demo':
             return _generate_demo_summary(summary, turns)
-        return await self.generate_reply(summary_request(summary, turns, self.context_budget))
+        request = summary_request(summary, turns, self.context_budget)
+        return ''.join([part async for part in self._call(request, purpose='summary')])
 
     async def generate_reply(self, messages: list[Message]) -> str:
+        return ''.join([part async for part in self._call(messages, purpose='reply')])
+
+    async def _call(self, messages: list[Message], *, purpose: str) -> AsyncIterator[str]:
+        """Ask the model and yield its answer; every attempt leaves one telemetry line.
+
+        If the main model fails before answering anything, the fallback model is asked once.
+        Auth and quota errors are not retried: both models share one API key.
+        """
         mode = self._settings.chat_mode
         if mode == 'demo':
-            return _generate_demo_reply(messages)
-
+            yield _generate_demo_reply(messages)
+            return
         if mode != 'chad':
             raise ChatServiceError(
                 500,
@@ -87,40 +147,53 @@ class ChatService:
             )
 
         client = self._resolve_chad_client()
-        try:
-            return await client.create_chat_completion(messages)
-        except ChadAuthError as exc:
-            raise ChatServiceError(
-                502,
-                'chad_auth_error',
-                'Ошибка авторизации в Chad API. Проверьте серверную переменную CHAD_API_KEY.',
-            ) from exc
-        except ChadQuotaError as exc:
-            raise ChatServiceError(
-                429,
-                'chad_quota_exceeded',
-                'Исчерпан лимит или баланс Chad API. '
-                'Попробуйте позже или проверьте квоту аккаунта.',
-            ) from exc
-        except ChadModelError as exc:
-            raise ChatServiceError(
-                502,
-                'chad_model_error',
-                'Выбранная модель Chad недоступна. Проверьте CHAD_MODEL и список моделей в '
-                'GET /api/v1/models.',
-            ) from exc
-        except ChadTimeoutError as exc:
-            raise ChatServiceError(
-                504,
-                'chad_timeout',
-                'Превышено время ожидания ответа от Chad API. Попробуйте повторить запрос.',
-            ) from exc
-        except ChadUnavailableError as exc:
-            raise ChatServiceError(
-                503,
-                'chad_unavailable',
-                'Сервис Chad API временно недоступен. Попробуйте повторить запрос позже.',
-            ) from exc
+        models = [self._settings.chad_model]
+        if self._settings.chad_fallback_model:
+            models.append(self._settings.chad_fallback_model)
+        prompt_chars = sum(len(message['content']) for message in messages)
+
+        for attempt, model in enumerate(models):
+            started = time.monotonic()
+            first_part_at: float | None = None
+            reply_chars = 0
+            outcome = 'ok'
+            try:
+                part = await client.create_chat_completion(messages, model)
+                first_part_at = time.monotonic()
+                reply_chars += len(part)
+                yield part
+                return
+            except ChadClientError as exc:
+                error = _service_error(exc)
+                outcome = error.code
+                retry = (
+                    first_part_at is None
+                    and attempt + 1 < len(models)
+                    and not isinstance(exc, ChadAuthError | ChadQuotaError)
+                )
+                if not retry:
+                    raise error from exc
+            except BaseException:
+                outcome = 'cancelled'
+                raise
+            finally:
+                now = time.monotonic()
+                logger.info(
+                    json.dumps(
+                        {
+                            'event': 'llm_call',
+                            'purpose': purpose,
+                            'model': model,
+                            'fallback': attempt > 0,
+                            'outcome': outcome,
+                            'ttft_ms': first_part_at and round((first_part_at - started) * 1000),
+                            'total_ms': round((now - started) * 1000),
+                            'prompt_chars': prompt_chars,
+                            'reply_chars': reply_chars,
+                        },
+                        ensure_ascii=False,
+                    )
+                )
 
     def _resolve_chad_client(self) -> ChadClient:
         if not self._settings.chad_api_key:

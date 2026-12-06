@@ -93,14 +93,16 @@ class ChadClient:
         self._timeout_seconds = timeout_seconds
         self._transport = transport
 
-    async def create_chat_completion(self, messages: list[dict[str, str]]) -> str:
+    async def create_chat_completion(
+        self, messages: list[dict[str, str]], model: str | None = None
+    ) -> str:
         url = f'{self._base_url}/chat/completions'
         headers = {
             'Authorization': f'Bearer {self._api_key}',
             'Content-Type': 'application/json',
         }
         body = {
-            'model': self._model,
+            'model': model or self._model,
             'messages': messages,
             'stream': False,
         }

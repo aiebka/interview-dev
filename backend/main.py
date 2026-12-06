@@ -18,6 +18,9 @@ from services.chat import ChatServiceError
 from services.ioc import ServiceProvider
 
 load_env_files()
+# Model-call telemetry is written at INFO; without this it would not be printed anywhere.
+logging.basicConfig(level=logging.INFO)
+logging.getLogger('httpx').setLevel(logging.WARNING)
 
 
 @asynccontextmanager

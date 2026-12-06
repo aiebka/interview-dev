@@ -18,6 +18,7 @@ class Settings:
     chad_api_base_url: str
     chad_timeout_seconds: float
     context_budget_chars: int = int(DEFAULT_CONTEXT_BUDGET_CHARS)
+    chad_fallback_model: str = ''
 
 
 def load_env_files() -> None:
@@ -73,4 +74,5 @@ def load_settings() -> Settings:
         chad_api_base_url=chad_api_base_url,
         chad_timeout_seconds=chad_timeout_seconds,
         context_budget_chars=_parse_budget(raw_budget or DEFAULT_CONTEXT_BUDGET_CHARS),
+        chad_fallback_model=os.environ.get('CHAD_FALLBACK_MODEL', '').strip(),
     )
