@@ -1,7 +1,8 @@
+import asyncio
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable
 
 from config import Settings, load_settings
 from integrations.chad import (
@@ -15,6 +16,10 @@ from integrations.chad import (
 from services.context import Message, summary_request
 
 logger = logging.getLogger(__name__)
+
+# Demo replies are streamed in small pieces so streaming is visible without an API key.
+DEMO_CHUNK_CHARS = 12
+DEMO_CHUNK_DELAY = 0.03
 
 
 class ChatServiceError(Exception):
@@ -95,6 +100,10 @@ _CHAD_ERRORS: tuple[tuple[type[ChadClientError], int, str, str], ...] = (
 )
 
 
+async def _whole(reply: Awaitable[str]) -> AsyncIterator[str]:
+    yield await reply
+
+
 def _service_error(exc: ChadClientError) -> ChatServiceError:
     return next(
         ChatServiceError(status, code, message)
@@ -129,7 +138,13 @@ class ChatService:
     async def generate_reply(self, messages: list[Message]) -> str:
         return ''.join([part async for part in self._call(messages, purpose='reply')])
 
-    async def _call(self, messages: list[Message], *, purpose: str) -> AsyncIterator[str]:
+    def stream_reply(self, messages: list[Message]) -> AsyncIterator[str]:
+        """The reply in fragments, as the model produces them."""
+        return self._call(messages, purpose='reply', stream=True)
+
+    async def _call(
+        self, messages: list[Message], *, purpose: str, stream: bool = False
+    ) -> AsyncIterator[str]:
         """Ask the model and yield its answer; every attempt leaves one telemetry line.
 
         If the main model fails before answering anything, the fallback model is asked once.
@@ -137,7 +152,13 @@ class ChatService:
         """
         mode = self._settings.chat_mode
         if mode == 'demo':
-            yield _generate_demo_reply(messages)
+            reply = _generate_demo_reply(messages)
+            if not stream:
+                yield reply
+                return
+            for start in range(0, len(reply), DEMO_CHUNK_CHARS):
+                yield reply[start : start + DEMO_CHUNK_CHARS]
+                await asyncio.sleep(DEMO_CHUNK_DELAY)
             return
         if mode != 'chad':
             raise ChatServiceError(
@@ -158,10 +179,14 @@ class ChatService:
             reply_chars = 0
             outcome = 'ok'
             try:
-                part = await client.create_chat_completion(messages, model)
-                first_part_at = time.monotonic()
-                reply_chars += len(part)
-                yield part
+                if stream and self._settings.chad_stream:
+                    parts = client.stream_chat_completion(messages, model)
+                else:
+                    parts = _whole(client.create_chat_completion(messages, model))
+                async for part in parts:
+                    first_part_at = first_part_at or time.monotonic()
+                    reply_chars += len(part)
+                    yield part
                 return
             except ChadClientError as exc:
                 error = _service_error(exc)

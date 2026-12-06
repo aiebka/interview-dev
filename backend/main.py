@@ -39,7 +39,7 @@ setup_dishka(make_async_container(DatabaseProvider(), ServiceProvider()), app)
 async def api_cache_control(request: Request, call_next) -> Response:
     response = await call_next(request)
     if request.url.path.startswith('/api/'):
-        response.headers['Cache-Control'] = 'no-store'
+        response.headers.setdefault('Cache-Control', 'no-store')
     return response
 
 

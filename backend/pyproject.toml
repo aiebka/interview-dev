@@ -5,6 +5,7 @@ description = "Starter FastAPI backend for technical interview web chat"
 requires-python = ">=3.12"
 dependencies = [
     "alembic>=1.14.0",
+    "anyio>=4.0",
     "argon2-cffi>=23.1.0",
     "asyncpg>=0.30.0",
     "dishka>=1.5.0",

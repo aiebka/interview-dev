@@ -4,6 +4,8 @@ import logging
 from collections.abc import AsyncIterator
 from uuid import UUID
 
+import anyio
+
 from models import Chat, ChatTurn
 from services.chat import ChatService, ChatServiceError
 from services.chat_storage import ChatStorage
@@ -19,10 +21,13 @@ async def send_turn(
     chat_id: UUID,
     turn_id: UUID,
     content: str,
+    *,
+    stream: bool = False,
 ) -> AsyncIterator[str]:
     """Yield the answer in fragments. The turn is saved once the caller has read them all.
 
-    No transaction or lock is held while the model is working.
+    No transaction or lock is held while the model is working. If the client disconnects while
+    the answer is still coming, the model call is dropped and nothing is saved.
     """
     if await storage.is_saved(owner_id, chat_id, turn_id, content):
         return
@@ -36,11 +41,20 @@ async def send_turn(
         )
     ]
     context = build_context(history, content, service.context_budget, chat.summary)
-    answer = (await service.generate_reply(context)).strip()
+    answer = ''
+    if stream:
+        async for part in service.stream_reply(context):
+            answer += part
+            yield part
+    else:
+        answer = await service.generate_reply(context)
+        yield answer
+    answer = answer.strip()
     if not answer or '\0' in answer:
         raise ChatServiceError(502, 'invalid_reply', 'Получен некорректный ответ модели.')
-    yield answer
-    await storage.add_turn(owner_id, chat_id, turn_id, content, answer)
+    # The answer is complete and paid for: save it even if the client has just disconnected.
+    with anyio.CancelScope(shield=True):
+        await storage.add_turn(owner_id, chat_id, turn_id, content, answer)
 
 
 async def _summarize_overflow(

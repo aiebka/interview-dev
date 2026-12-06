@@ -8,11 +8,16 @@ export interface UiChatMessage extends ChatMessage {
   id: string;
 }
 
-export type SendChatFn = (messages: ChatMessage[]) => Promise<ChatMessage>;
+export type SendChatFn = (
+  messages: ChatMessage[],
+  onDelta: (text: string) => void,
+) => Promise<ChatMessage>;
 
 export class ChatStore {
   messages: UiChatMessage[] = [];
   pendingMessage: UiChatMessage | null = null;
+  /** The assistant's answer received so far, while it is still streaming. */
+  pendingReply = '';
   input = '';
   isLoading = false;
   isNavigating = false;
@@ -38,7 +43,11 @@ export class ChatStore {
   }
 
   get visibleMessages(): UiChatMessage[] {
-    return this.pendingMessage ? [...this.messages, this.pendingMessage] : this.messages;
+    if (!this.pendingMessage) return this.messages;
+    const reply: UiChatMessage[] = this.pendingReply
+      ? [{ id: 'pending-reply', role: 'assistant', content: this.pendingReply }]
+      : [];
+    return [...this.messages, this.pendingMessage, ...reply];
   }
 
   get busy(): boolean {
@@ -135,7 +144,13 @@ export class ChatStore {
     try {
       if (this.storage) {
         const chatId = await this.ensureChat(this.storage);
-        const detail = await this.storage.send(chatId, turnId, content, this.messages.length / 2);
+        const detail = await this.storage.send(
+          chatId,
+          turnId,
+          content,
+          this.messages.length / 2,
+          this.appendReply,
+        );
         runInAction(() => {
           this.messages.push(...detail.messages);
           this.updateChat(detail.chat);
@@ -145,7 +160,7 @@ export class ChatStore {
           role,
           content,
         }));
-        const reply = await this.sendChat(history);
+        const reply = await this.sendChat(history, this.appendReply);
         runInAction(() => this.messages.push(userMessage, { ...reply, id: this.nextId() }));
       }
       runInAction(() => { this.failedTurn = null; });
@@ -158,9 +173,14 @@ export class ChatStore {
     } finally {
       runInAction(() => {
         this.pendingMessage = null;
+        this.pendingReply = '';
         this.isLoading = false;
       });
     }
+  }
+
+  private appendReply(text: string): void {
+    this.pendingReply += text;
   }
 
   private async ensureChat(storage: typeof savedChats): Promise<string> {

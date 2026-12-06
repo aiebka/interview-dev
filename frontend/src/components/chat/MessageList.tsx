@@ -43,7 +43,7 @@ export const MessageList = observer(({ store }: MessageListProps) => {
         })
       )}
 
-      {store.isLoading && (
+      {store.isLoading && !store.pendingReply && (
         <div className={styles.statusRow} role="status" aria-live="polite">
           <span className={styles.statusDot} aria-hidden="true" />
           <span>Ассистент готовит ответ…</span>

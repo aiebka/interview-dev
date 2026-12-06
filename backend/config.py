@@ -19,6 +19,7 @@ class Settings:
     chad_timeout_seconds: float
     context_budget_chars: int = int(DEFAULT_CONTEXT_BUDGET_CHARS)
     chad_fallback_model: str = ''
+    chad_stream: bool = True
 
 
 def load_env_files() -> None:
@@ -75,4 +76,5 @@ def load_settings() -> Settings:
         chad_timeout_seconds=chad_timeout_seconds,
         context_budget_chars=_parse_budget(raw_budget or DEFAULT_CONTEXT_BUDGET_CHARS),
         chad_fallback_model=os.environ.get('CHAD_FALLBACK_MODEL', '').strip(),
+        chad_stream=os.environ.get('CHAD_STREAM', '').strip().lower() not in {'false', '0', 'no'},
     )

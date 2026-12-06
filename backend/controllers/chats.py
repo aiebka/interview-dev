@@ -4,9 +4,11 @@ from uuid import UUID, uuid4
 
 from dishka.integrations.fastapi import DishkaRoute, FromDishka
 from fastapi import APIRouter, Depends, Request, Response
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field, StrictInt, StringConstraints
 
 from controllers.chat import ChatMessage, get_chat_service
+from controllers.streaming import ndjson_stream
 from models import Chat, ChatTurn
 from services.accounts import SESSION_COOKIE, AccountService
 from services.chat import ChatService
@@ -134,3 +136,20 @@ async def send_message(
     async for _ in send_turn(storage, service, owner, chat_id, payload.id, payload.content):
         pass
     return _detail(*await storage.get(owner, chat_id, payload.after))
+
+
+@router.post('/{chat_id}/messages/stream')
+async def stream_message(
+    chat_id: UUID,
+    payload: SendTurn,
+    owner: Owner,
+    storage: FromDishka[ChatStorage],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+) -> StreamingResponse:
+    async def finish(_: str) -> ChatDetail:
+        return _detail(*await storage.get(owner, chat_id, payload.after))
+
+    fragments = send_turn(
+        storage, service, owner, chat_id, payload.id, payload.content, stream=True
+    )
+    return await ndjson_stream(fragments, finish)
