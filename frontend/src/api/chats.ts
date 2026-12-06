@@ -1,5 +1,5 @@
 import type { ChatMessage } from './chat';
-import { apiRequest, jsonRequest } from './http';
+import { apiRequest, jsonRequest, streamRequest } from './http';
 
 export interface ChatSummary {
   id: string;
@@ -23,12 +23,17 @@ export const savedChats = {
   rename: (id: string, title: string) =>
     apiRequest<ChatSummary>(`/api/chats/${id}`, jsonRequest('PATCH', { title })),
   delete: (id: string) => apiRequest<void>(`/api/chats/${id}`, { method: 'DELETE' }),
-  send: (chatId: string, id: string, content: string, memoryLimit?: number) =>
-    apiRequest<ChatDetail>(
-      `/api/chats/${chatId}/messages`,
-      jsonRequest(
-        'POST',
-        memoryLimit !== undefined ? { id, content, memory_limit: memoryLimit } : { id, content },
-      ),
+  // `after` is how many turns the client already has; the server returns only later ones.
+  send: (
+    chatId: string,
+    id: string,
+    content: string,
+    after: number,
+    onDelta: (text: string) => void,
+  ) =>
+    streamRequest<ChatDetail>(
+      `/api/chats/${chatId}/messages/stream`,
+      { id, content, after },
+      onDelta,
     ),
 };

@@ -10,9 +10,11 @@
 ChatView / ChatComposer (frontend/src/components/chat/)
   → ChatStore (frontend/src/stores/ChatStore.ts)
   → Next.js same-origin proxy /api/* (frontend/next.config.ts)
-  → POST /api/chats/{id}/messages и ChatStorage (с PostgreSQL)
-    или POST /api/chat (диалог в памяти)
-  → ChatService (backend/services/chat.py)
+  → POST /api/chats/{id}/messages/stream (с PostgreSQL)
+    или POST /api/chat/stream (диалог в памяти страницы)
+  → сценарий отправки (backend/services/conversation.py):
+    повтор хода → пересказ → контекст → модель → сохранение
+  → ChatService (backend/services/chat.py): основная модель, запасная, телеметрия
   → ChadClient (backend/integrations/chad.py) или локальный demo-режим
 ```
 
@@ -77,19 +79,70 @@ uv run --locked alembic check
 `/api/auth/{register,login,me,logout}` управляет сессией в HttpOnly cookie.
 `/api/chats` возвращает чаты текущего пользователя и создаёт новый чат.
 `/api/chats/{id}` читает, переименовывает или удаляет чат.
-`POST /api/chats/{id}/messages` принимает UUID хода и текст вопроса, загружает контекст из БД
-и возвращает сохранённую переписку. UUID позволяет повторить запрос после сбоя без дубля в истории.
+`POST /api/chats/{id}/messages` принимает UUID хода, текст вопроса и необязательное поле `after`:
+сколько ходов чата уже есть у клиента. Контекст сервер собирает из БД сам, в ответе приходят
+только ходы после `after` (по умолчанию все). UUID позволяет повторить запрос после сбоя без
+дубля в истории.
 При включённом PostgreSQL исходный `POST /api/chat` тоже требует входа.
 
 Бэкенд использует один асинхронный пул SQLAlchemy на процесс. Dishka выдаёт `AsyncSession`
-на запрос, а сервисы управляют транзакциями через `session.begin()`. Историю читаем перед
-вызовом модели, затем в отдельной транзакции проверяем версию чата и сохраняем пару
-«вопрос — ответ». Если параллельный запрос успел изменить чат, сервер вернёт `409`,
-и повторная отправка возьмёт обновлённую историю.
+на запрос, а сервисы управляют транзакциями через `session.begin()`. Чат читается без
+блокировки, и пока модель отвечает, транзакция не удерживается. Готовый ход сохраняется
+короткой транзакцией на следующую свободную позицию, поэтому два сообщения, отправленные
+одновременно из разных вкладок, сохраняются оба; ответ на второе может не учитывать первое.
+
+## Память чата
+
+Контекст для модели собирает сервер, клиент на него не влияет.
+
+- В модель уходят самые свежие реплики в пределах бюджета `CONTEXT_BUDGET_CHARS`
+  (по умолчанию 24000 символов) и новый вопрос.
+- Когда диалог перестаёт помещаться, старые ходы сворачиваются в пересказ. Его делает та же
+  модель перед ответом; пересказ хранится в чате, уходит в модель сообщением с ролью `system`
+  и обновляется при следующем переполнении. Дословно после пересказа остаётся не больше
+  половины бюджета. За один запрос в пересказ уходит не больше одного бюджета текста, поэтому
+  старый длинный чат догоняет постепенно.
+- Если пересказ не удался, ответ всё равно даётся: контекст обрезается до бюджета.
+- История в БД и в интерфейсе остаётся полной. Без PostgreSQL историю хранит страница:
+  сервер обрезает её по тому же бюджету, пересказа нет.
+
+## Запасная модель и телеметрия
+
+Если задана `CHAD_FALLBACK_MODEL`, она отвечает, когда основная модель не дала ни одного
+фрагмента ответа из-за таймаута, недоступности или ошибки модели. При ошибке авторизации и
+исчерпанной квоте переключения нет: ключ у моделей общий.
+
+Каждая попытка вызова модели пишет в лог одну запись:
+
+```text
+INFO:services.chat:{"event": "llm_call", "purpose": "reply", "model": "backup", "fallback": true,
+  "outcome": "ok", "ttft_ms": 412, "total_ms": 3050, "prompt_chars": 1830, "reply_chars": 640}
+```
+
+`purpose` — `reply` или `summary`; `outcome` — `ok`, код ошибки или `cancelled` (клиент не
+дождался ответа).
+
+## Потоковая выдача ответа
+
+`POST /api/chat/stream` и `POST /api/chats/{id}/messages/stream` принимают те же тела, что
+обычные эндпоинты, и отвечают `application/x-ndjson`:
+
+```json
+{"delta": "При"}
+{"delta": "вет"}
+{"done": {"message": {"role": "assistant", "content": "Привет"}}}
+```
+
+- `done` содержит то же, что вернул бы обычный эндпоинт.
+- Ошибка до первого фрагмента — обычный HTTP-ответ `{"detail", "code"}`; после — строка
+  `{"error": {"detail", "code"}}`, ход не сохраняется.
+- Клиент закрыл соединение посреди ответа — генерация останавливается, ход не сохраняется;
+  повтор с тем же UUID начинает заново. Ответ, полученный целиком, сохраняется в любом случае.
+- `CHAD_STREAM=false` запрашивает у Chad ответ целиком.
 
 ## Реальный режим (`CHAT_MODE=chad`)
 
-В реальном режиме бэкенд отправляет запросы в публичный API Chad (`POST https://ask.chadgpt.ru/api/v1/chat/completions`) с параметрами `model`, `messages` и `stream: false`. Серверный ключ `CHAD_API_KEY` передаётся только с бэкенда в заголовке `Authorization: Bearer ...` и никогда не попадает в браузер.
+В реальном режиме бэкенд отправляет запросы в публичный API Chad (`POST https://ask.chadgpt.ru/api/v1/chat/completions`) с параметрами `model`, `messages` и `stream` (`true` для потоковых эндпоинтов). Серверный ключ `CHAD_API_KEY` передаётся только с бэкенда в заголовке `Authorization: Bearer ...` и никогда не попадает в браузер.
 
 1. Если в репозитории ещё нет `.env`, скопируйте шаблон в корень:
 
@@ -105,6 +158,8 @@ uv run --locked alembic check
    CHAD_MODEL=gpt-6.2-sol
    CHAD_API_BASE_URL=https://ask.chadgpt.ru/api/v1
    CHAD_TIMEOUT_SECONDS=30
+   CHAD_FALLBACK_MODEL=   # необязательно: запасная модель
+   CHAD_STREAM=true       # необязательно: false отключает потоковый запрос к Chad
    ```
 
    Актуальные ID доступных текстовых моделей можно проверить запросом к API:
@@ -153,7 +208,8 @@ uv run --locked alembic check
 | Контроллеры и Pydantic-схемы | [backend/controllers/](backend/controllers/) |
 | Аккаунты и хранение чатов | [backend/services/accounts.py](backend/services/accounts.py), [backend/services/chat_storage.py](backend/services/chat_storage.py) |
 | Сессии, модели и миграции | [backend/db.py](backend/db.py), [backend/models/](backend/models/), [backend/alembic/](backend/alembic/) |
-| Сервис диалога и demo/chad логика | [backend/services/chat.py](backend/services/chat.py) |
+| Сценарий отправки, сбор контекста, формат потока | [backend/services/conversation.py](backend/services/conversation.py), [backend/services/context.py](backend/services/context.py), [backend/controllers/streaming.py](backend/controllers/streaming.py) |
+| Вызов модели: demo/chad, запасная модель, телеметрия | [backend/services/chat.py](backend/services/chat.py) |
 | HTTP-клиент публичного API Chad | [backend/integrations/chad.py](backend/integrations/chad.py) |
 
 ## Проверки и сборка
@@ -174,3 +230,15 @@ export TEST_DATABASE_URL=postgresql+asyncpg://127.0.0.1/interview_chat_test
 DATABASE_URL="$TEST_DATABASE_URL" uv run --locked alembic upgrade head
 uv run --locked pytest -v
 ```
+
+## Как проверить память, запасную модель и поток
+
+1. **Поток.** В demo-режиме из «Быстрого старта» отправьте сообщение: ответ растёт по мере
+   генерации.
+2. **Пересказ.** Запустите бэкенд с PostgreSQL и `CONTEXT_BUDGET_CHARS=600` и пишите в один
+   чат. Через 3–7 сообщений demo-ответ начнёт заканчиваться словами
+   `Пересказ в контексте: есть.`; переписка на экране остаётся полной, пересказ лежит в
+   `chats.summary`.
+3. **Запасная модель.** С ключом Chad укажите в `CHAD_MODEL` несуществующую модель, а в
+   `CHAD_FALLBACK_MODEL` рабочую: ответ придёт, в логе будут две записи `llm_call` —
+   `outcome: "chad_model_error"` и `fallback: true, outcome: "ok"`.

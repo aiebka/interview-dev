@@ -1,4 +1,4 @@
-import { apiRequest, ChatApiError } from './http';
+import { ChatApiError, streamRequest } from './http';
 
 export type ChatRole = 'user' | 'assistant';
 
@@ -9,7 +9,6 @@ export interface ChatMessage {
 
 export interface ChatRequestPayload {
   messages: ChatMessage[];
-  memory_limit?: number;
 }
 
 export interface ChatResponsePayload {
@@ -18,15 +17,14 @@ export interface ChatResponsePayload {
 
 export async function sendChatMessage(
   messages: ChatMessage[],
-  memoryLimit?: number,
+  onDelta: (text: string) => void,
 ): Promise<ChatMessage> {
-  const payload: ChatRequestPayload =
-    memoryLimit !== undefined ? { messages, memory_limit: memoryLimit } : { messages };
-  const parsed = await apiRequest<Partial<ChatResponsePayload> | null>('/api/chat', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(payload),
-  });
+  const payload: ChatRequestPayload = { messages };
+  const parsed = await streamRequest<Partial<ChatResponsePayload> | null>(
+    '/api/chat/stream',
+    payload,
+    onDelta,
+  );
   const reply = parsed?.message;
   if (
     !reply ||
